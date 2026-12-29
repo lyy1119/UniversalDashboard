@@ -1,0 +1,212 @@
+name: Build and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  PROJECT_NAME: UniversalDashboard
+jobs:
+  check-ref:
+    if: "!github.event.deleted && (github.ref_type != 'tag' || github.event_name == 'push')"
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9][A-Za-z0-9._-]{0,99}$ ]]
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            ref=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-80)
+            echo "version=$ref-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+  test:
+    needs: check-ref
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test ./... -count=1
+  web:
+    needs: check-ref
+    runs-on: ubuntu-latest
+    env:
+      VITE_APP_VERSION: ${{ needs.check-ref.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm test --if-present
+          npm run build
+          test -f dist/index.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist/
+          retention-days: 14
+          if-no-files-found: error
+
+  build:
+    needs: [check-ref, test, web]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            runner: ubuntu-latest
+            ext: ''
+          - os: linux
+            arch: arm64
+            runner: ubuntu-latest
+            ext: ''
+          - os: windows
+            arch: amd64
+            runner: ubuntu-latest
+            ext: '.exe'
+          - os: windows
+            arch: arm64
+            runner: ubuntu-latest
+            ext: '.exe'
+    env:
+      VERSION: ${{ needs.check-ref.outputs.version }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      BIN_EXT: ${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile
+        shell: bash
+        run: |
+          mkdir -p build
+          CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "build/$PROJECT_NAME$BIN_EXT" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.os }}-${{ matrix.arch }}
+          path: build/UniversalDashboard${{ matrix.ext }}
+          retention-days: 14
+          if-no-files-found: error
+  docker:
+    needs: [check-ref, build]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.check-ref.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-${{ matrix.arch }}
+          path: image/bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: image/web-dist
+      - uses: docker/setup-buildx-action@v3
+      - shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx build --platform "linux/$ARCH" -f Dockerfile -t "universaldashboard:$VERSION" --output type=docker,dest=image.tar image
+          gzip -c image.tar > "$PROJECT_NAME-$VERSION-docker-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-${{ matrix.arch }}
+          path: UniversalDashboard-*-docker-*.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+  release:
+    needs: [check-ref, docker]
+    if: needs.check-ref.outputs.release == 'true' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/ci/release_notes.py "$GITHUB_REF_NAME"
+      - uses: actions/download-artifact@v4
+        with:
+          path: incoming
+      - name: Package binaries, web and images
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir artifacts
+          stem="$PROJECT_NAME-$GITHUB_REF_NAME"
+          for arch in amd64 arm64; do
+            for os in linux windows; do
+              ext=""
+              if [[ "$os" == windows ]]; then ext=".exe"; fi
+              python scripts/ci/package.py --binary "incoming/bin-$os-$arch/$PROJECT_NAME$ext" --stem "$stem-$os-$arch" --os "$os" --dest artifacts
+            done
+            cp "incoming/docker-$arch/$stem-docker-$arch.tar.gz" artifacts/
+          done
+          test -f incoming/web-dist/index.html
+          tar -C incoming/web-dist -czf "artifacts/$stem-web-dist.tar.gz" .
+          (cd incoming/web-dist && zip -qr "../../artifacts/$stem-web-dist.zip" .)
+      - name: Generate checksums
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          body_path: release-body.md
+          files: artifacts/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

@@ -32,3 +32,12 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+.env
+.env.*
+!.env.example
+__pycache__/
+target/
+node_modules/
+dist/
+release-body.md
+artifacts/
